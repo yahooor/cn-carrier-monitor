@@ -2,7 +2,7 @@
 """移动网厅健康探针 —— 用于判断「维护中 / 端点已变更 / 会话失效 / 正常」。
 
 用法:
-    python mobile_health_probe.py            # 用当前 mobile_cookie.txt + 代理探测
+    python mobile_health_probe.py            # 从 CARRIER_PROBE_PROXY 读取代理
     python mobile_health_probe.py --no-proxy # 直连探测
 
 判别规则（基于 2026-11-07 实测）：
@@ -13,6 +13,7 @@
 """
 import argparse
 import html
+import os
 import re
 import sys
 
@@ -22,7 +23,7 @@ UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
 )
-DEFAULT_PROXY = "http://Clash:AkEGjd42@192.168.31.123:7890"
+DEFAULT_PROXY = os.environ.get("CARRIER_PROBE_PROXY", "").strip()
 
 MAINTENANCE_MARKS = (
     "升级公告", "系统升级", "升级期间", "系统优化升级",
@@ -141,6 +142,8 @@ def main():
     ap.add_argument("--no-proxy", action="store_true")
     ap.add_argument("--cookie", default="mobile_cookie.txt")
     args = ap.parse_args()
+    if not args.no_proxy and not DEFAULT_PROXY:
+        ap.error("设置 CARRIER_PROBE_PROXY 或使用 --no-proxy 直连")
 
     cookies = cookie_dict(args.cookie)
     if not cookies:

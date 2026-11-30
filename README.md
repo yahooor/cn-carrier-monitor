@@ -242,6 +242,8 @@ triggers:
 
 ### 快速判断移动网厅状态
 
+代理模式从环境变量 `CARRIER_PROBE_PROXY` 读取地址与认证信息。请在本机受控配置中设置该变量。
+
 ```bash
 python tools/mobile_health_probe.py          # 经代理探测（需 curl_cffi）
 python tools/mobile_health_probe.py --no-proxy
