@@ -93,6 +93,7 @@ class CarrierDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.last_error: dict[str, Any] | None = None
         # 选项快照：用于区分「用户改设置」与「凭证滑动续期」两种 entry 更新
         self.options_snapshot: dict[str, Any] = dict(entry.options)
+        self._entry_data_snapshot: dict[str, Any] = dict(entry.data)
 
         # 每个账号独立会话，避免 Cookie 串号；强制 IPv4 + 公共 DNS
         self.session = aiohttp.ClientSession(connector=build_connector(legacy_tls=True))
@@ -510,12 +511,16 @@ class CarrierDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         now = time.time()
         if now - self._last_persist_at < CREDENTIAL_PERSIST_INTERVAL:
             return
+        # 配置变更会重载条目。旧客户端可能仍在完成轮询，必须保留重载前写入的新数据。
+        entry_data = self.entry.data
+        if entry_data != self._entry_data_snapshot:
+            return
         exported = self.client.export_credentials() or {}
-        updates = {}
+        updates: dict[str, Any] = {}
         for key, value in exported.items():
             if value in (None, ""):
                 continue
-            old = self.entry.data.get(key)
+            old = entry_data.get(key)
             if old == value:
                 continue
             if self._looks_like_regression(old, value):
@@ -524,10 +529,11 @@ class CarrierDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             updates[key] = value
         if not updates:
             return
-        self._last_persist_at = now
-        _LOGGER.debug("更新账号凭证（滑动续期）: %s", sorted(updates.keys()))
-        new_data = {**self.entry.data, **updates}
+        _LOGGER.debug("更新账号凭证（滑动续期）: %s", sorted(updates))
+        new_data = {**entry_data, **updates}
         self.hass.config_entries.async_update_entry(self.entry, data=new_data)
+        self._entry_data_snapshot = new_data
+        self._last_persist_at = now
 
     # ------------------------------------------------------------------ SMS 自动重登
 

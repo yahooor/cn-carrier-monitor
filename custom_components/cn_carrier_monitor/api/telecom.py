@@ -655,6 +655,16 @@ class TelecomClient(CarrierClient):
         self._parse_summary(resp_data["data"], data)
         return finish(data)
 
+    def export_credentials(self) -> dict[str, Any]:
+        """Export the v1 service-password session and its query region for reload."""
+        if self._v2 or not self._password:
+            return {}
+        return {
+            "token": self._token,
+            "province_code": self._province_code,
+            "city_code": self._city_code,
+        }
+
     # ------------------------------------------------------------------ parse
 
     @parse_safe
