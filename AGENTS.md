@@ -15,13 +15,11 @@ pytest -q                             # 期望 136 passed, 2 skipped
 ruff check .                          # 必须全绿
 ```
 
-## 部署（**不在 HACS**，走手动部署）
+## 安装与更新
 
-```bash
-haops deploy custom_components/cn_carrier_monitor --name cn_carrier_monitor --restart
-```
-
-部署前会自动 tar 备份远端目录；`--no-backup` 可跳过。装完读日志确认无 ERROR。
+- Home Assistant 2026.11 及以上，在 Marketplace 接入 GitHub，选择「从链接添加」，填入公开仓库地址 `https://github.com/yahooor/cn-carrier-monitor`，然后通过 Marketplace 安装或更新。
+- Home Assistant 旧版本，通过 HACS 添加本仓库为自定义集成后安装或更新。
+- 更新后按界面提示重启 Home Assistant，确认集成已加载，并核对启动日志。
 
 ## 架构要点
 

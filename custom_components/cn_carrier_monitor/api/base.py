@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 from datetime import datetime
+from http.cookies import Morsel
 from typing import Any
 
 import aiohttp
@@ -229,6 +230,7 @@ class CarrierClient:
         timeout: int = REQUEST_TIMEOUT,
         allow_error_status: bool = True,
         content_type_override: str | None = None,
+        response_cookies: dict[str, Morsel[str]] | None = None,
     ) -> tuple[int, str]:
         merged = {"User-Agent": "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36"}
         if headers:
@@ -253,7 +255,10 @@ class CarrierClient:
                     _LOGGER.debug("%s HTTP %s: %s", url, resp.status, body[:200])
                 # Set-Cookie 交给子类回收（如移动 wx 通道的 uuid→d.sid 重签）；
                 # 空实现兜底，不影响不关心 Cookie 的运营商
-                self.absorb_cookies(getattr(resp, "cookies", None))
+                cookies = getattr(resp, "cookies", None)
+                self.absorb_cookies(cookies)
+                if response_cookies is not None and cookies and 200 <= resp.status < 300:
+                    response_cookies.update(cookies)
                 return resp.status, body
         except aiohttp.ClientSSLError as err:
             # 证书校验失败是配置/环境问题，不该被当成"运营商改协议"反复重试

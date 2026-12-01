@@ -571,7 +571,8 @@ class ChinaCarrierMonitorConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         if user_input is not None:
             phone = user_input[CONF_PHONE]
             cookie = user_input[CONF_COOKIES].strip()
-            session = aiohttp.ClientSession(connector=build_connector(legacy_tls=True))
+            session = aiohttp.ClientSession(connector=build_connector(legacy_tls=True),
+                                            cookie_jar=aiohttp.DummyCookieJar())
             try:
                 client = UnicomCookieClient(
                     session, {"phone": phone, "cookies": cookie})
@@ -580,7 +581,7 @@ class ChinaCarrierMonitorConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     CONF_CARRIER: CARRIER_UNICOM,
                     CONF_AUTH_MODE: AUTH_UNICOM_COOKIE,
                     CONF_PHONE: phone or str(snapshot.get("phone") or ""),
-                    CONF_COOKIES: cookie,
+                    CONF_COOKIES: client.export_credentials()["cookies"],
                     CONF_INTERVAL: int(user_input.get(CONF_INTERVAL, DEFAULT_INTERVAL)),
                 }
             except CarrierAuthError:

@@ -19,15 +19,19 @@
 - **自动重新认证**：会话失效时自动发起 reauth 配置流，通知你重新登录
 - **服务**：`cn_carrier_monitor.refresh` 手动刷新（可指定 `entry_id` 或 `phone`）；`cn_carrier_monitor.inject_token` 调试/运维用，把浏览器收割的 token/Cookie 直接灌入指定号码并重载条目
 - **集成图标**：自带 `brand/` 品牌图（含暗色变体与 @2x），HA 2026.3+ 自动显示，无需任何配置
-- HACS 可装；中文界面
+- 支持 Marketplace 和 HACS 安装，提供中文界面
 
-## 安装
+## 安装与更新
 
 > **版本要求：需要 Home Assistant 2025.3 或更高。** 集成使用
 > `AddConfigEntryEntitiesCallback`（2025.3 引入）注册实体平台，更早的版本
 > 会因 ImportError 导致 sensor/button 平台整体加载失败（表现为一个实体都没有）。
 
-### HACS（推荐）
+### Home Assistant 2026.11 及以上（Marketplace）
+
+先在 Marketplace 接入 GitHub，再选择「从链接添加」，填入公开仓库地址 `https://github.com/yahooor/cn-carrier-monitor`。添加后可在 Marketplace 安装或更新「中国运营商话费监控」，并按界面提示重启 Home Assistant。
+
+### Home Assistant 旧版本（HACS）
 
 1. HACS → 右上角菜单 → 自定义存储库
 2. 填入本仓库地址，类别选「集成」
@@ -44,7 +48,7 @@ pip install -r requirements-dev.txt   # 测试与 lint 依赖
 pytest -q && ruff check .
 ```
 
-AI 会话请先读 [AGENTS.md](AGENTS.md)——里面有手动部署方式、四运营商协议差异、
+AI 会话请先读 [AGENTS.md](AGENTS.md)，了解分版本安装方式、四运营商协议差异、
 测试文件按批次命名的查找技巧，以及「不要强行抽公共基类」的说明。
 
 ## 各运营商接入指南

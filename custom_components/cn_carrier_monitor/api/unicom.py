@@ -17,6 +17,9 @@ import random
 import re
 import time
 import urllib.parse
+from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
+from http.cookies import Morsel
 from typing import Any
 
 import aiohttp
@@ -801,35 +804,107 @@ class UnicomCookieClient(CarrierClient):
             "ticket": "", "ticketPhone": "", "ticketChannel": "", "version": "WT",
         }
 
-    async def _query_wt(self, url: str) -> dict[str, Any]:
+    @staticmethod
+    def _wt_cookie_updates(
+        url: str, response_cookies: dict[str, Morsel[str]],
+    ) -> dict[str, str]:
+        """Accept only live response cookies scoped to both HTTPS WT queries."""
+        source = urllib.parse.urlsplit(url)
+        host = "m.client.10010.com"
+        if source.scheme != "https" or source.netloc != host:
+            return {}
+        paths = tuple(urllib.parse.urlsplit(endpoint).path for endpoint in (
+            UNICOM_PACKAGE_URL, UNICOM_BALANCE_URL,
+        ))
+        if source.path not in paths:
+            return {}
+        updates: dict[str, str] = {}
+        for name, cookie in response_cookies.items():
+            domain = cookie["domain"].lower().lstrip(".")
+            path = cookie["path"] or source.path.rpartition("/")[0] or "/"
+            if domain not in ("", host) or not path.startswith("/"):
+                continue
+            prefix = path if path.endswith("/") else f"{path}/"
+            if not all(target == path or target.startswith(prefix) for target in paths):
+                continue
+            if not cookie.value or any(char in cookie.coded_value for char in ";\r\n"):
+                continue
+            try:
+                if cookie["max-age"] and int(cookie["max-age"]) <= 0:
+                    continue
+                if cookie["expires"]:
+                    expires = parsedate_to_datetime(cookie["expires"])
+                    if expires.replace(tzinfo=expires.tzinfo or UTC) <= datetime.now(UTC):
+                        continue
+            except (TypeError, ValueError, OverflowError):
+                continue
+            updates[name] = cookie.coded_value
+        return updates
+
+    def _merge_wt_cookie_updates(self, updates: dict[str, str]) -> str:
+        """Build a candidate header using only existing, unambiguous cookie names."""
+        if not updates:
+            return self._cookie
+        parts = [part.strip().partition("=") for part in self._cookie.split(";")]
+        names = [name for name, separator, _ in parts if separator]
+        replacements = {
+            name: value for name, value in updates.items() if names.count(name) == 1
+        }
+        if not any(name in replacements and replacements[name] != value for name, _, value in parts):
+            return self._cookie
+        return "; ".join(
+            f"{name}{separator}{replacements.get(name, value)}"
+            for name, separator, value in parts if name
+        )
+
+    def export_credentials(self) -> dict[str, Any]:
+        """Export the WT session used by this account's next poll."""
+        return {"cookies": self._cookie}
+
+    async def _query_wt(
+        self, url: str, cookie: str, updates: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
+        response_cookies: dict[str, Morsel[str]] = {}
         status, body = await self._request(
             "POST", url, form=self._wt_form(),
             headers={
                 "User-Agent": self.WT_UA,
                 "Referer": self.WT_REFERER,
-                "Cookie": self._cookie,
+                "Cookie": cookie,
                 "Content-Type": "application/x-www-form-urlencoded",
             },
+            response_cookies=response_cookies,
         )
-        text = (body or "").strip()
-        if text in ("999998", "999999") or status in (401, 403):
+        if status in (401, 403):
+            raise CarrierAuthError("unicom_session_expired")
+        if status == 429:
+            raise CarrierError("联通查询暂时受限（HTTP 429）", "rate_limit:http_429")
+        if not 200 <= status < 300:
+            raise CarrierError(f"联通查询失败（HTTP {status}）", f"http_status:{status}")
+        if (body or "").strip() in ("999998", "999999"):
             raise CarrierAuthError("unicom_session_expired")
         try:
             payload = json.loads(body)
         except ValueError as err:
             raise CarrierError(f"联通查询响应异常: {body[:120]}") from err
-        if isinstance(payload, dict):
-            code = str(payload.get("code") or "")
-            if code in ("999998", "999999", "1001"):
-                raise CarrierAuthError("unicom_session_expired")
-        return payload if isinstance(payload, dict) else {}
+        if not isinstance(payload, dict):
+            return {}
+        if str(payload.get("code") or "") in ("999998", "999999", "1001"):
+            raise CarrierAuthError("unicom_session_expired")
+        response_phone = str(payload.get("desmobile") or "")
+        if re.fullmatch(r"[0-9]{11}", response_phone) and self.phone and response_phone != self.phone:
+            raise CarrierAuthError("unicom_session_mismatch")
+        if updates is not None:
+            updates.update(self._wt_cookie_updates(url, response_cookies))
+        return payload
 
     async def async_fetch(self) -> dict[str, Any]:
         data = empty_data("unicom", self.phone)
         if not self._cookie:
             raise CarrierAuthError("unicom_session_expired")
 
-        package = await self._query_wt(UNICOM_PACKAGE_URL)
+        cookie_updates: dict[str, str] = {}
+        package = await self._query_wt(UNICOM_PACKAGE_URL, self._cookie, cookie_updates)
         usage = _parse_ocs_usage(package)
         for key, value in usage.items():
             if value:
@@ -858,15 +933,20 @@ class UnicomCookieClient(CarrierClient):
         if package.get("canUseSmsAll") is not None:
             data["extra"]["sms_all"] = package.get("canUseSmsAll")
 
+        if not any(data[key] is not None for key in ("plan_name", "flow_general", "voice")):
+            cookie_updates.clear()
+        candidate_cookie = self._merge_wt_cookie_updates(cookie_updates)
+        balance_error: CarrierError | None = None
+        balance_valid = False
         try:
-            balance = await self._query_wt(UNICOM_BALANCE_URL)
+            balance = await self._query_wt(UNICOM_BALANCE_URL, candidate_cookie)
             if balance:
-                data["balance"] = to_float(
-                    balance.get("canusefeecustNew") or balance.get("canusefeecust")
-                )
-                data["month_cost"] = to_float(
-                    balance.get("totalrealfee") or balance.get("realfeecustnew")
-                )
+                data["balance"] = to_float(balance.get("canusefeecustNew"))
+                if data["balance"] is None:
+                    data["balance"] = to_float(balance.get("canusefeecust"))
+                data["month_cost"] = to_float(balance.get("totalrealfee"))
+                if data["month_cost"] is None:
+                    data["month_cost"] = to_float(balance.get("realfeecustnew"))
                 for src_key, dst in (
                     ("curntbalancecust", "balance_current"),
                     ("allbowefeecust", "owed"),
@@ -882,8 +962,10 @@ class UnicomCookieClient(CarrierClient):
                 limit = to_float(balance.get("canuselimitcust"))
                 if limit is not None:
                     data["credit_limit"] = limit
+                balance_valid = data["balance"] is not None or data["month_cost"] is not None
         except CarrierError as err:
-            _LOGGER.debug("联通余额查询失败（忽略）: %s", err)
+            balance_error = err
+            _LOGGER.debug("联通余额查询失败: %s", err)
 
         # 总量兜底：通用 + 定向
         if data["flow_total"] is None:
@@ -901,5 +983,9 @@ class UnicomCookieClient(CarrierClient):
             and data["flow_general"] is None
             and data["voice"] is None
         ):
-            raise CarrierAuthError("unicom_session_expired")
+            if balance_error is not None:
+                raise balance_error
+            raise ParseAnomalyError("联通查询未返回可用的账户数据")
+        if balance_valid:
+            self._cookie = candidate_cookie
         return finish(data)

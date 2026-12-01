@@ -65,13 +65,14 @@ def classify_exception(err: BaseException) -> str:
         # 必须在 CarrierAuthError 之前判断：维护期凭据是好的，归 auth_expired
         # 会弹「请重新登录」并触发自动发短信，对维护全是无效动作。
         return CATEGORY_MAINTENANCE
-    if isinstance(err, CarrierAuthError):
-        # 风控/频控子类（如电信 3005 需滑块 / 3007 操作频繁）：凭据本身有效，
-        # 归 auth_expired 会把用户引向"重新登录"这个无效动作
-        detail = str(getattr(err, "detail", "") or "")
+    if isinstance(err, CarrierError):
+        detail = str(err.detail or "")
         if detail.startswith("rate_limit:"):
             return CATEGORY_RATE_LIMIT
-        return CATEGORY_AUTH
+        if detail == "http_status:503":
+            return CATEGORY_NETWORK
+        if isinstance(err, CarrierAuthError):
+            return CATEGORY_AUTH
     if isinstance(err, ParseAnomalyError):
         return CATEGORY_DRIFT
     if isinstance(err, CarrierError):

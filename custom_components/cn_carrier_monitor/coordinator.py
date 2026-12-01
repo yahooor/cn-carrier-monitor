@@ -23,6 +23,7 @@ from .api import (
 )
 from .const import CARRIER_LABELS, DEFAULT_INTERVAL, DOMAIN
 from .event_log import (
+    CATEGORY_RATE_LIMIT,
     EVENT_CIRCUIT_OPEN,
     EVENT_FAILURE,
     EVENT_SUCCESS,
@@ -95,12 +96,14 @@ class CarrierDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.options_snapshot: dict[str, Any] = dict(entry.options)
         self._entry_data_snapshot: dict[str, Any] = dict(entry.data)
 
-        # 每个账号独立会话，避免 Cookie 串号；强制 IPv4 + 公共 DNS
-        self.session = aiohttp.ClientSession(connector=build_connector(legacy_tls=True))
+        # WT 使用条目自己的 Cookie 头。仅采纳客户端在成功查询后校验过的轮换值。
+        client_data = {**dict(entry.options), **dict(entry.data)}
+        wt_mode = self.carrier == "unicom" and client_data.get("auth_mode") == "cookie"
+        self.session = aiohttp.ClientSession(
+            connector=build_connector(legacy_tls=True),
+            cookie_jar=aiohttp.DummyCookieJar() if wt_mode else None,
+        )
         try:
-            # client 的 data 合并 options：proxy_url 等运行参数在选项里改，
-            # client 每次重建（reload/凭证续期）都能拿到最新值
-            client_data = {**dict(entry.options), **dict(entry.data)}
             self.client = create_client(self.carrier, self.session, client_data)
         except Exception:
             # 构造失败时不能留下未关闭的会话
@@ -176,6 +179,10 @@ class CarrierDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             # 会自动刷新，无需额外通知（额外通知会造成两次写入与状态抖动）。
             return self._degraded_snapshot(err, maintenance=True)
         except CarrierAuthError as err:
+            if classify_exception(err) == CATEGORY_RATE_LIMIT:
+                await self._record_transient_failure(err, started)
+                raise UpdateFailed(str(err)) from err
+            self._clear_maintenance()
             self.last_error = self._error_info(err)
             self._auth_fail_streak += 1
             # 认证失败同样计入熔断计数：否则 cookie 类账号会按轮询间隔无限
@@ -201,7 +208,7 @@ class CarrierDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     self.hass.async_create_task(self._async_safe_send_relogin_sms())
             # 降级保实体（Pocket-Carrier 同策略）：有历史数据时返回旧值并标记
             # 登录失效，实体保持可用而不是整条卸载；首次（无数据）才走官方重认证
-            has_data = isinstance(self.data, dict) and bool(self.data)
+            has_data = self._has_business_data()
             if not has_data or circuit_open:
                 self._notify_needs_human(f"认证失败：{err}")
             # 认证失败后拉长轮询间隔（无人处理时不要每 30 分钟空转一次）
@@ -222,25 +229,12 @@ class CarrierDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self._notify_failure_state()
             raise ConfigEntryAuthFailed(str(err)) from err
         except CarrierError as err:
-            self.last_error = self._error_info(err)
-            await self._emit_event(EVENT_FAILURE, err=err, started=started)
-            self._fail_streak += 1
-            self._last_fail_at = time.time()
-            # network 类失败同样要退避：原先只有认证失败才退避，network 一直
-            # 按 30 分钟硬打（实测维护期 38 小时打了 380+ 次必然失败的请求）。
-            self._apply_network_backoff()
-            # 失败也要让实体刷新状态（HA 只在成功路径通知 listener）
-            self._notify_failure_state()
+            await self._record_transient_failure(err, started)
             raise UpdateFailed(str(err)) from err
         except asyncio.CancelledError:
             raise
         except Exception as err:  # noqa: BLE001
-            self.last_error = self._error_info(err)
-            await self._emit_event(EVENT_FAILURE, err=err, started=started)
-            self._fail_streak += 1
-            self._last_fail_at = time.time()
-            self._apply_network_backoff()
-            self._notify_failure_state()
+            await self._record_transient_failure(err, started)
             _LOGGER.exception("%s 更新时出现未预期异常", self.entry.title)
             raise UpdateFailed(f"查询失败: {err}") from err
 
@@ -260,6 +254,34 @@ class CarrierDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         except Exception as err:  # noqa: BLE001
             _LOGGER.debug("凭证回写失败（忽略）: %s", err)
         return data
+
+    async def _record_transient_failure(self, err: BaseException, started: float) -> None:
+        """Back off and update diagnostics for a failure unrelated to authentication."""
+        self._clear_maintenance()
+        self.last_error = self._error_info(err)
+        await self._emit_event(EVENT_FAILURE, err=err, started=started)
+        self._fail_streak += 1
+        self._last_fail_at = time.time()
+        self._apply_network_backoff()
+        self._notify_failure_state()
+
+    def _clear_maintenance(self) -> None:
+        """Remove stale maintenance status when a later poll reports another outcome."""
+        self._maintenance = False
+        if isinstance(self.data, dict) and (extra := self.data.get("extra")):
+            if "maintenance" in extra or "maintenance_error" in extra:
+                cleaned = dict(extra)
+                cleaned.pop("maintenance", None)
+                cleaned.pop("maintenance_error", None)
+                self.data = {**self.data, "extra": cleaned}
+
+    def _has_business_data(self) -> bool:
+        """Determine whether the snapshot contains previously fetched account data."""
+        return isinstance(self.data, dict) and any(
+            value is not None
+            for key, value in self.data.items()
+            if key not in ("carrier", "phone", "updated_at", "extra")
+        )
 
     @staticmethod
     def _error_info(err: BaseException) -> dict[str, Any]:
@@ -338,7 +360,7 @@ class CarrierDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     def session_state(self) -> str:
         """会话健康度（供 session_state 实体与诊断包使用）。
 
-        判定顺序即严重度：熔断 > 需人工 > 降级 > 维护中 > 正常。
+        判定顺序为熔断、当前维护、认证失败、其他失败和正常。
 
         `maintenance`（2026-11-07 新增）：运营商整站升级维护。此时凭据有效、
         不需要人处理，区别于"需要重新登录"——自动化据此可以既不弹告警，
@@ -346,11 +368,11 @@ class CarrierDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         """
         if self._fail_streak >= self.FAILURE_THRESHOLD:
             return "circuit_open"
-        if self._auth_fail_streak > 0:
-            return "degraded" if self.data else "needs_human"
         if self._maintenance:
             return "maintenance"
-        return "healthy"
+        if self._auth_fail_streak > 0:
+            return "degraded" if self._has_business_data() else "needs_human"
+        return "degraded" if self._fail_streak > 0 else "healthy"
 
     def _apply_adaptive_interval(self) -> None:
         """认证失败后按 1/2/4/8 倍拉长轮询间隔（封顶 24h）。
